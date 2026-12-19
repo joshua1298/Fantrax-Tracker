@@ -2,7 +2,6 @@ import streamlit as st
 from fantrax_auth import get_league
 
 st.set_page_config(page_title="Fantrax Line Combinations", layout="wide")
-
 # ---------------------------------------------------------------------------
 # Custom styling for NHL / Daily Faceoff style player cards
 # ---------------------------------------------------------------------------
@@ -10,32 +9,32 @@ st.markdown(
     """
     <style>
     .line-header {
-        font-size: 0.9rem;
+        font-size: 0.78rem;
         font-weight: 700;
         letter-spacing: 0.06em;
         text-transform: uppercase;
         color: #9aa4b2;
-        margin: 1.25rem 0 0.45rem 0;
+        margin: 0.45rem 0 0.25rem 0;
         border-bottom: 1px solid #2b3440;
-        padding-bottom: 0.25rem;
+        padding-bottom: 0.15rem;
     }
     .player-card {
         background: #161b22;
         border: 1px solid #2d3748;
-        border-radius: 10px;
-        padding: 0.7rem 0.85rem;
+        border-radius: 8px;
+        padding: 0.45rem 0.65rem;
         display: flex;
         align-items: center;
-        gap: 0.8rem;
-        margin-bottom: 0.5rem;
+        gap: 0.65rem;
+        margin-bottom: 0.2rem;
     }
     .fpg-badge {
         background: #1f6feb;
         color: #ffffff;
         font-weight: 800;
-        font-size: 1.25rem;
-        min-width: 58px;
-        height: 58px;
+        font-size: 1.1rem;
+        min-width: 50px;
+        height: 48px;
         border-radius: 8px;
         display: flex;
         flex-direction: column;
@@ -70,12 +69,12 @@ st.markdown(
     .empty-slot {
         background: #0d1117;
         border: 1px dashed #30363d;
-        border-radius: 10px;
-        padding: 0.9rem;
+        border-radius: 8px;
+        padding: 0.55rem;
         text-align: center;
         color: #6e7681;
-        font-size: 0.85rem;
-        margin-bottom: 0.5rem;
+        font-size: 0.8rem;
+        margin-bottom: 0.2rem;
     }
     </style>
     """,
@@ -175,50 +174,147 @@ def render_player_card(player: dict | None, badge_mode: str, min_fpg: float, max
         unsafe_allow_html=True,
     )
 
-
-# ---------------------------------------------------------------------------
-# Connect to Fantrax via your existing fantrax_auth.py
-# ---------------------------------------------------------------------------
 try:
-    league = get_league()
-except Exception as exc:
-    st.error(f"Failed to connect to Fantrax: {exc}")
-    st.exception(exc)
+    def get_cached_league():
+        return get_league()
+except Exception as e:
+    st.error(f"Error: {e}")
+    st.exception(e)
     st.stop()
 
 
-def load_teams_and_players(league_obj):
-    """Extracts {team_name: [player_dict, ...]} from the Fantrax league."""
-    teams = {}
-    raw_teams = getattr(league_obj, "teams", {})
-    if callable(raw_teams):
-        raw_teams = raw_teams()
+def _extract_salaries_from_roster(roster_obj) -> dict[str, str]:
+    """Builds a {scorerId: salary_str} map from the raw Fantrax roster tables."""
+    salaries = {}
+    for table in roster_obj._data.get("tables", []):
+        headers = table.get("header", {}).get("cells", [])
+        salary_idx = None
+        for idx, h in enumerate(headers):
+            sort_key = str(h.get("sortKey", "")).upper()
+            short_name = str(h.get("shortName", "")).upper()
+            name = str(h.get("name", "")).upper()
+            if "SALARY" in sort_key or short_name == "SAL" or "SALARY" in name:
+                salary_idx = idx
+                break
 
-    if isinstance(raw_teams, dict):
-        team_iter = raw_teams.values()
-    elif isinstance(raw_teams, list):
-        team_iter = raw_teams
-    else:
-        team_iter = []
+        if salary_idx is None:
+            continue
 
-    for team in team_iter:
-        t_name = getattr(team, "name", str(team))
-        roster = getattr(team, "roster", None)
-        players = []
+        for row in table.get("rows", []):
+            scorer = row.get("scorer")
+            cells = row.get("cells", [])
+            if scorer and salary_idx < len(cells):
+                scorer_id = scorer.get("scorerId")
+                val = cells[salary_idx].get("content", "")
+                if scorer_id and val not in (None, ""):
+                    salaries[scorer_id] = str(val)
 
-        if roster is not None:
-            raw_rows = getattr(roster, "rows", roster)
-            if isinstance(raw_rows, list):
-                for row in raw_rows:
-                    p_obj = getattr(row, "player", row)
-                    players.append(build_player_dict(p_obj, t_name))
-
-        teams[t_name] = players
-
-    return teams
+    return salaries
 
 
-teams_data = load_teams_and_players(league)
+def _extract_cap_info(roster_obj) -> dict[str, float]:
+    cap_info = {"used": 0.0, "cap": 0.0}
+    info_list = roster_obj._data.get("miscData", {}).get("salaryInfo", {}).get("info", [])
+    for item in info_list:
+        if item.get("key") == "salaryUsed":
+            cap_info["used"] = float(item.get("value", 0.0))
+        elif item.get("key") == "salaryCap":
+            cap_info["cap"] = float(item.get("value", 0.0))
+    return cap_info
+
+
+def _find_salary_in_dict(data: dict | None):
+    if not isinstance(data, dict):
+        return None
+    for key, val in data.items():
+        if "salary" in key.lower() or "cap" in key.lower():
+            if isinstance(val, (int, float, str)) and val != "":
+                return val
+        elif isinstance(val, dict):
+            nested = _find_salary_in_dict(val)
+            if nested is not None:
+                return nested
+    return None
+
+
+def build_player_dict_from_row(row, team_name: str = "", salary_map: dict | None = None) -> dict | None:
+    """Extracts player info, FP/G, and salary from a RosterRow."""
+    player = getattr(row, "player", None)
+    if player is None:
+        return None
+
+    name = str(getattr(player, "name", "Unknown"))
+    raw_pos = str(getattr(player, "pos_short_name", "") or "").upper()
+    nhl_team = str(getattr(player, "team_short_name", getattr(player, "team_name", "")) or "")
+    fpg_raw = getattr(row, "fantasy_points_per_game", None)
+
+    scorer_id = getattr(player, "id", None)
+    salary = (salary_map or {}).get(scorer_id, 0)
+
+    try:
+        fpg_val = float(fpg_raw) if fpg_raw is not None else 0.0
+    except (ValueError, TypeError):
+        fpg_val = 0.0
+
+    primary_pos = raw_pos.split(",")[0].split("/")[0].strip()
+
+    return {
+            "name": name,
+            "pos": primary_pos,
+            "raw_pos": raw_pos or "—",
+            "salary": salary,
+            "fpg": fpg_val,
+            "nhl_team": nhl_team,
+            "fantasy_team": team_name,
+            "on_ir": bool(getattr(player, "injured_reserve", False)),
+        }
+
+
+@st.cache_data(ttl=300, show_spinner="Loading league rosters...")
+def load_teams_and_players(_league_obj):
+        teams = {}
+        cap_by_team = {}
+        for team in getattr(_league_obj, "teams", []) or []:
+            t_name = str(getattr(team, "name", str(team)))
+            roster_obj = team.roster()
+            salary_map = _extract_salaries_from_roster(roster_obj)
+            cap_by_team[t_name] = _extract_cap_info(roster_obj)
+            players = []
+            for row in getattr(roster_obj, "rows", []) or []:
+                p_dict = build_player_dict_from_row(row, t_name, salary_map)
+                if p_dict is not None:
+                    players.append(p_dict)
+            teams[t_name] = players
+        return teams, cap_by_team
+
+try:
+    print("[DEBUG] calling get_cached_league()", flush=True)
+    league = get_cached_league()
+    print("[DEBUG] got league; calling load_teams_and_players()", flush=True)
+    teams_data, cap_data = load_teams_and_players(league)
+    print(f"[DEBUG] loaded {len(teams_data)} teams", flush=True)
+except Exception as e:
+    print(f"[DEBUG] exception: {e!r}", flush=True)
+    st.error(f"Failed to load fantrax: {e}")
+    st.exception(e)
+    st.stop()
+
+team_names = sorted(teams_data.keys())
+pages = team_names + ["Free Agents"]
+if not pages:
+    st.warning("No teams or pages available.")
+    st.stop()
+
+if "sidebar_page_radio" not in st.session_state:
+    st.session_state["sidebar_page_radio"] = pages[0]
+if "main_page_select" not in st.session_state:
+    st.session_state["main_page_select"] = st.session_state["sidebar_page_radio"]
+
+def _sync_from_sidebar():
+    st.session_state["main_page_select"] = st.session_state["sidebar_page_radio"]
+
+def _sync_from_dropdown():
+    st.session_state["sidebar_page_radio"] = st.session_state["main_page_select"]
 
 # Compute league-wide FP/G range so OVR ratings stay consistent across pages
 all_fpgs = [p["fpg"] for roster in teams_data.values() for p in roster if p["fpg"] > 0]
@@ -230,109 +326,44 @@ league_max_fpg = max(all_fpgs) if all_fpgs else 1.0
 # Sidebar Navigation
 # ---------------------------------------------------------------------------
 st.sidebar.title("League Pages")
-team_names = sorted(teams_data.keys())
-pages = team_names + ["Free Agents"]
-selected_page = st.sidebar.radio("View", pages)
+st.sidebar.radio(
+    "Teams & Free Agents",
+    pages,
+    key="sidebar_page_radio",
+    on_change=_sync_from_sidebar,
+)
 
-badge_mode = st.sidebar.radio("Card Badge", ["FP/G", "Overall (OVR)"])
+
 
 if st.sidebar.button("Refresh League Data"):
+    st.cache_data.clear()
     st.cache_resource.clear()
-    st.rerun()
+col_select, col_toggle, = st.columns((.35, .65), vertical_alignment="bottom")
+with col_select:
+    selected_page = st.selectbox(
+        "Select team or page",
+        pages,
+        key="main_page_select",
+        on_change=_sync_from_dropdown,
+    )
+with col_toggle:
+    use_ovr = st.toggle(
+        "Show OVR",
+        value=False,
+        key="badge_mode_toggle",
+    )
+badge_mode = "Overall (OVR)" if use_ovr else "FP/G"
+
+selected_page = st.session_state["main_page_select"]
+
+all_fpgs = [p["fpg"] for roster in teams_data.values() for p in roster if p["fpg"] > 0]
+league_min_fpg = min(all_fpgs) if all_fpgs else 0.0
+league_max_fpg = max(all_fpgs) if all_fpgs else 1.0
 
 
-# ---------------------------------------------------------------------------
-# Page 1: Team Line Combinations (NHL Franchise Mode / Daily Faceoff layout)
-# ---------------------------------------------------------------------------
-if selected_page != "Free Agents":
-    roster = teams_data.get(selected_page, [])
 
-    st.title(selected_page)
-
-    total_salary = 0.0
-    for p in roster:
-        try:
-            total_salary += float(str(p["salary"]).replace("$", "").replace(",", ""))
-        except (ValueError, TypeError):
-            pass
-
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Rostered Players", len(roster))
-    c2.metric("Team Cap Hit", format_salary(total_salary))
-    avg_fpg = sum(p["fpg"] for p in roster) / len(roster) if roster else 0.0
-    c3.metric("Avg FP/G", f"{avg_fpg:.2f}")
-
-    # Sort each position group highest FP/G first so Line 1 / Pair 1 / Starter appear at the top
-    def by_pos(valid_positions):
-        group = [p for p in roster if p["pos"] in valid_positions]
-        return sorted(group, key=lambda x: x["fpg"], reverse=True)
-
-    lw_list = by_pos({"LW"})
-    c_list = by_pos({"C"})
-    rw_list = by_pos({"RW"})
-    d_list = by_pos({"D", "LD", "RD"})
-    g_list = by_pos({"G"})
-
-    # Forwards: 4 Lines (LW - C - RW)
-    st.subheader("Forwards")
-    for line_idx in range(4):
-        st.markdown(f'<div class="line-header">Line {line_idx + 1}</div>', unsafe_allow_html=True)
-        col_lw, col_c, col_rw = st.columns(3)
-        with col_lw:
-            render_player_card(lw_list[line_idx] if line_idx < len(lw_list) else None, badge_mode, league_min_fpg, league_max_fpg)
-        with col_c:
-            render_player_card(c_list[line_idx] if line_idx < len(c_list) else None, badge_mode, league_min_fpg, league_max_fpg)
-        with col_rw:
-            render_player_card(rw_list[line_idx] if line_idx < len(rw_list) else None, badge_mode, league_min_fpg, league_max_fpg)
-
-    # Defense: 3 Pairs
-    st.subheader("Defense")
-    for pair_idx in range(3):
-        st.markdown(f'<div class="line-header">Pair {pair_idx + 1}</div>', unsafe_allow_html=True)
-        col_ld, col_rd = st.columns(2)
-        left_d = d_list[pair_idx * 2] if pair_idx * 2 < len(d_list) else None
-        right_d = d_list[pair_idx * 2 + 1] if pair_idx * 2 + 1 < len(d_list) else None
-        with col_ld:
-            render_player_card(left_d, badge_mode, league_min_fpg, league_max_fpg)
-        with col_rd:
-            render_player_card(right_d, badge_mode, league_min_fpg, league_max_fpg)
-
-    # Goalies
-    st.subheader("Goalies")
-    col_g1, col_g2 = st.columns(2)
-    with col_g1:
-        render_player_card(g_list[0] if len(g_list) > 0 else None, badge_mode, league_min_fpg, league_max_fpg)
-    with col_g2:
-        render_player_card(g_list[1] if len(g_list) > 1 else None, badge_mode, league_min_fpg, league_max_fpg)
-
-    # Fallback table for extras / scratched players / IR
-    placed_names = {
-        p["name"]
-        for p in (lw_list[:4] + c_list[:4] + rw_list[:4] + d_list[:6] + g_list[:2])
-    }
-    extras = [p for p in roster if p["name"] not in placed_names]
-    if extras:
-        st.subheader("Bench / Extra Roster Spots")
-        st.dataframe(
-            [
-                {
-                    "Player": p["name"],
-                    "Pos": p["raw_pos"],
-                    "FP/G": round(p["fpg"], 2),
-                    "OVR": calc_ovr(p["fpg"], league_min_fpg, league_max_fpg),
-                    "Salary": format_salary(p["salary"]),
-                }
-                for p in sorted(extras, key=lambda x: x["fpg"], reverse=True)
-            ],
-            use_container_width=True,
-            hide_index=True,
-        )
-
-
-# ---------------------------------------------------------------------------
-# Page 2: Free Agents
-# ---------------------------------------------------------------------------
-else:
+print("[DEBUG] before render", flush=True)
+if selected_page == "Free Agents":
     st.title("Free Agents")
     st.caption("Filter available players by position or search by name.")
 
@@ -366,7 +397,7 @@ else:
                 }
                 for p in free_agents
             ],
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
         )
     else:
@@ -374,3 +405,112 @@ else:
             "No free agents loaded yet. If `league.free_agents` returns a different structure "
             "or isn't exposed for your league type, inspect it once in Python and plug those fields into `free_agents`."
         )
+else:
+    roster = teams_data.get(selected_page, [])
+    st.title(selected_page)
+
+    total_salary = 0.0
+    for p in roster:
+        try:
+            total_salary += float(str(p["salary"]).replace("$", "").replace(",", ""))
+        except (ValueError, TypeError):
+            pass
+    team_cap = cap_data.get(selected_page, {"used": total_salary, "cap": 0.0})
+    cap_used = team_cap["used"] or total_salary
+    cap_limit = team_cap["cap"]
+    cap_display = format_salary(cap_used)
+    if cap_limit > 0:
+        pct = (cap_used / cap_limit) * 100
+        cap_display = f"{cap_display} ({pct:.1f}%)"
+
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Rostered Players", len(roster))
+    c2.metric("Team Cap Hit", cap_display)
+    avg_fpg = sum(p["fpg"] for p in roster) / len(roster) if roster else 0.0
+    c3.metric("Avg FP/G", f"{avg_fpg:.2f}")
+
+    # Sort each position group highest FP/G first so Line 1 / Pair 1 / Starter appear at the top
+    def by_pos(valid_positions):
+        group = [p for p in roster if p["pos"] in valid_positions]
+        return sorted(group, key=lambda x: x["fpg"], reverse=True)
+
+    lw_list = by_pos({"LW"})
+    c_list = by_pos({"C"})
+    rw_list = by_pos({"RW"})
+    d_list = by_pos({"D", "LD", "RD"})
+    g_list = by_pos({"G"})
+
+    # Forwards: 4 Lines (LW - C - RW)
+    with st.container():
+        st.subheader("Forwards")
+        for line_idx in range(4):
+            col_lw, col_c, col_rw = st.columns(3)
+            with col_lw:
+                render_player_card(lw_list[line_idx] if line_idx < len(lw_list) else None, badge_mode, league_min_fpg, league_max_fpg)
+            with col_c:
+                render_player_card(c_list[line_idx] if line_idx < len(c_list) else None, badge_mode, league_min_fpg, league_max_fpg)
+            with col_rw:
+                render_player_card(rw_list[line_idx] if line_idx < len(rw_list) else None, badge_mode, league_min_fpg, league_max_fpg)
+
+    # Defense: 3 Pairs
+    with st.container():
+        st.subheader("Defense")
+        for pair_idx in range(3):
+            col_ld, col_rd = st.columns(2)
+            left_d = d_list[pair_idx * 2] if pair_idx * 2 < len(d_list) else None
+            right_d = d_list[pair_idx * 2 + 1] if pair_idx * 2 + 1 < len(d_list) else None
+            with col_ld:
+                render_player_card(left_d, badge_mode, league_min_fpg, league_max_fpg)
+            with col_rd:
+                render_player_card(right_d, badge_mode, league_min_fpg, league_max_fpg)
+
+    # Goalies
+    with st.container():
+        st.subheader("Goalies")
+        col_g1, col_g2 = st.columns(2)
+        with col_g1:
+            render_player_card(g_list[0] if len(g_list) > 0 else None, badge_mode, league_min_fpg, league_max_fpg)
+        with col_g2:
+            render_player_card(g_list[1] if len(g_list) > 1 else None, badge_mode, league_min_fpg, league_max_fpg)
+
+    # Fallback table for extras / scratched players / IR
+    placed_names = {
+        p["name"]
+        for p in (lw_list[:4] + c_list[:4] + rw_list[:4] + d_list[:6] + g_list[:2])
+    }
+    ir_players = [p for p in roster if p.get("on_ir")]
+    bench_players = [
+        p for p in roster
+        if p["name"] not in placed_names and not p.get("on_ir")
+    ]
+
+    def _render_extra_table(title: str, players_list: list[dict]):
+        with st.container(border=True):
+            st.subheader(title)
+            if not players_list:
+                st.caption("None")
+                return
+            st.dataframe(
+                [
+                    {
+                        "Player": p["name"],
+                        "Pos": p["raw_pos"],
+                        "FP/G": round(p["fpg"], 2),
+                        "OVR": calc_ovr(p["fpg"], league_min_fpg, league_max_fpg),
+                        "Salary": format_salary(p["salary"]),
+                    }
+                    for p in sorted(players_list, key=lambda x: x["fpg"], reverse=True)
+                ],
+                width="stretch",
+                hide_index=True,
+            )
+
+    if bench_players or ir_players:
+        with st.container():
+            _render_extra_table("Bench", bench_players)
+        with st.container():
+            _render_extra_table("Injured Reserve (IR)", ir_players)
+print("[DEBUG] after render", flush=True)
+
+
+
