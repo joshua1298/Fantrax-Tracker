@@ -298,59 +298,108 @@ if not pages:
     st.warning("No teams or pages available.")
     st.stop()
 
-if "sidebar_page_radio" not in st.session_state:
-    st.session_state["sidebar_page_radio"] = pages[0]
-if "main_page_select" not in st.session_state:
-    st.session_state["main_page_select"] = st.session_state["sidebar_page_radio"]
+if "active_page" not in st.session_state:
+    st.session_state["active_page"] = pages[0]
 
-def _sync_from_sidebar():
-    st.session_state["main_page_select"] = st.session_state["sidebar_page_radio"]
+active_page = st.session_state["active_page"]
+if active_page not in pages:
+    active_page = pages[0]
+    st.session_state["active_page"] = active_page
 
-def _sync_from_dropdown():
-    st.session_state["sidebar_page_radio"] = st.session_state["main_page_select"]
+def _on_section_change():
+    section = st.session_state["sidebar_section_radio"]
+    if section == "Free Agents":
+        st.session_state["active_page"] = "Free Agents"
+        st.session_state["main_page_select"] = "Free Agents"
+    else:
+        if st.session_state["active_page"] == "Free Agents":
+            st.session_state["active_page"] = team_names[0]
+            st.session_state["main_page_select"] = team_names[0]
+            st.session_state["sidebar_page_radio"] = team_names[0]
+
+def _on_team_radio_change():
+    picked = st.session_state["sidebar_page_radio"]
+    st.session_state["active_page"] = picked
+    st.session_state["main_page_select"] = picked
+
+def _on_dropdown_change():
+    picked = st.session_state["main_page_select"]
+    st.session_state["active_page"] = picked
+    if picked == "Free Agents":
+        st.session_state["sidebar_section_radio"] = "Free Agents"
+    else:
+        st.session_state["sidebar_section_radio"] = "Teams"
+        st.session_state["sidebar_page_radio"] = picked
 
 # Compute league-wide FP/G range so OVR ratings stay consistent across pages
 all_fpgs = [p["fpg"] for roster in teams_data.values() for p in roster if p["fpg"] > 0]
 league_min_fpg = min(all_fpgs) if all_fpgs else 0.0
 league_max_fpg = max(all_fpgs) if all_fpgs else 1.0
 
-
 # ---------------------------------------------------------------------------
 # Sidebar Navigation
 # ---------------------------------------------------------------------------
-st.sidebar.title("League Pages")
-st.sidebar.radio(
-    "Teams & Free Agents",
-    pages,
-    key="sidebar_page_radio",
-    on_change=_sync_from_sidebar,
+if "active_page" not in st.session_state:
+    st.session_state["active_page"] = pages[0]
+if "main_page_select" not in st.session_state:
+    st.session_state["main_page_select"] = st.session_state["active_page"]
+if "sidebar_section_radio" not in st.session_state:
+    st.session_state["sidebar_section_radio"] = (
+        "Free Agents" if st.session_state["active_page"] == "Free Agents" else "Teams"
+    )
+if "sidebar_page_radio" not in st.session_state and team_names:
+    st.session_state["sidebar_page_radio"] = (
+        st.session_state["active_page"]
+        if st.session_state["active_page"] in team_names
+        else team_names[0]
+    )
+
+
+default_section = "Free Agents" if active_page == "Free Agents" else "Teams"
+if "sidebar_section_radio" not in st.session_state:
+    st.session_state["sidebar_section_radio"] = default_section
+
+section_mode = st.sidebar.radio(
+    "Pages",
+    ["Teams", "Free Agents"],
+    key="sidebar_section_radio",
+    label_visibility="collapsed",
+    on_change=_on_section_change,
 )
 
-
+if section_mode != "Free Agents":
+    st.sidebar.title("All Team Pages")
+    team_index = team_names.index(active_page) if active_page in team_names else 0
+    selected_team = st.sidebar.radio(
+        "Teams",
+        team_names,
+        key="sidebar_page_radio",
+        on_change=_on_team_radio_change,
+    )
+else:
+    selected_team = "Free Agents"
 
 if st.sidebar.button("Refresh League Data"):
     load_teams_and_players.clear()
+    st.rerun()
 
-    
-col_select, _ = st.columns((.35, .65), vertical_alignment="bottom")
+# Main page dropdown synced to active_page
+col_select, _ = st.columns((0.35, 0.65), vertical_alignment="bottom")
 with col_select:
     selected_page = st.selectbox(
         "Select team or page",
         pages,
         key="main_page_select",
-        on_change=_sync_from_dropdown,
+        on_change=_on_dropdown_change,
     )
 
-use_ovr = False
+# Read the toggle state after it is rendered (or read st.session_state.get("badge_mode_toggle", False))
+use_ovr = bool(st.session_state.get("badge_mode_toggle", False))
 badge_mode = "Overall (OVR)" if use_ovr else "FP/G"
-
-selected_page = st.session_state["main_page_select"]
 
 all_fpgs = [p["fpg"] for roster in teams_data.values() for p in roster if p["fpg"] > 0]
 league_min_fpg = min(all_fpgs) if all_fpgs else 0.0
 league_max_fpg = max(all_fpgs) if all_fpgs else 1.0
-
-
 
 
 if selected_page == "Free Agents":
@@ -509,7 +558,3 @@ else:
             _render_extra_table("Bench", bench_players)
         with st.container():
             _render_extra_table("Injured Reserve (IR)", ir_players)
-
-
-
-
