@@ -1,5 +1,6 @@
 import streamlit as st
 from fantrax_auth import get_league
+import html
 
 st.set_page_config(page_title="Fantrax Line Combinations", layout="wide")
 # ---------------------------------------------------------------------------
@@ -166,21 +167,17 @@ def render_player_card(player: dict | None, badge_mode: str, min_fpg: float, max
                 <span class="fpg-label">{badge_lbl}</span>
             </div>
             <div class="player-info">
-                <div class="player-name">{player['name']}</div>
-                <div class="player-meta">{meta_text}</div>
+                <div class="player-name">{html.escape(player['name'])}</div>
+                <div class="player-meta">{html.escape(meta_text)}</div>
             </div>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-try:
-    def get_cached_league():
-        return get_league()
-except Exception as e:
-    st.error(f"Error: {e}")
-    st.exception(e)
-    st.stop()
+
+def get_cached_league():
+    return get_league()
 
 
 def _extract_salaries_from_roster(roster_obj) -> dict[str, str]:
@@ -332,8 +329,9 @@ st.sidebar.radio(
 
 
 if st.sidebar.button("Refresh League Data"):
-    st.cache_data.clear()
-    st.cache_resource.clear()
+    load_teams_and_players.clear()
+
+    
 col_select, _ = st.columns((.35, .65), vertical_alignment="bottom")
 with col_select:
     selected_page = st.selectbox(
@@ -511,7 +509,7 @@ else:
             _render_extra_table("Bench", bench_players)
         with st.container():
             _render_extra_table("Injured Reserve (IR)", ir_players)
-print("[DEBUG] after render", flush=True)
+
 
 
 
