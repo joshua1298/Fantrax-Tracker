@@ -269,20 +269,33 @@ def build_player_dict_from_row(row, team_name: str = "", salary_map: dict | None
 
 @st.cache_data(ttl=300, show_spinner="Loading league rosters...")
 def load_teams_and_players(_league_obj):
-        teams = {}
-        cap_by_team = {}
-        for team in getattr(_league_obj, "teams", []) or []:
-            t_name = str(getattr(team, "name", str(team)))
+    teams = {}
+    cap_by_team = {}
+    valid_periods = sorted(_league_obj.scoring_dates.keys())
+
+    for team in getattr(_league_obj, "teams", []) or []:
+        t_name = str(getattr(team, "name", str(team)))
+        try:
             roster_obj = team.roster()
-            salary_map = _extract_salaries_from_roster(roster_obj)
-            cap_by_team[t_name] = _extract_cap_info(roster_obj)
-            players = []
-            for row in getattr(roster_obj, "rows", []) or []:
-                p_dict = build_player_dict_from_row(row, t_name, salary_map)
-                if p_dict is not None:
-                    players.append(p_dict)
-            teams[t_name] = players
-        return teams, cap_by_team
+        except KeyError as err:
+            missing_period = err.args[0]
+            earlier_periods = [p for p in valid_periods if p < missing_period]
+            fallback_period = earlier_periods[-1] if earlier_periods else valid_periods[-1]
+            roster_obj = _league_obj.team_roster(
+                team_id=team.id,
+                period_number=fallback_period,
+            )
+
+        salary_map = _extract_salaries_from_roster(roster_obj)
+        cap_by_team[t_name] = _extract_cap_info(roster_obj)
+        players = []
+        for row in getattr(roster_obj, "rows", []) or []:
+            p_dict = build_player_dict_from_row(row, t_name, salary_map)
+            if p_dict is not None:
+                players.append(p_dict)
+        teams[t_name] = players
+
+    return teams, cap_by_team
 
 try:
     league = get_cached_league()
