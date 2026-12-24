@@ -1,1 +1,1 @@
-Link to deployed app: [fantrax-tracker.streamlit.app](url)
+[Deployed App](https://fantrax-tracker.streamlit.app/)
